@@ -64,27 +64,40 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    let selections: number[][] = [];
-
     const selectionsRaw = form.get("selections");
 
-    if (typeof selectionsRaw === "string" && selectionsRaw) {
-      selections = JSON.parse(selectionsRaw);
-
-      if (
-        !Array.isArray(selections) ||
-        selections.some(
-          (item) =>
-            !Array.isArray(item) ||
-            item.some((page) => !Number.isInteger(page))
-        )
-      ) {
-        return NextResponse.json(
-          { error: "Invalid page selections" },
-          { status: 400 }
-        );
-      }
+    if (typeof selectionsRaw !== "string" || !selectionsRaw) {
+      return NextResponse.json(
+        { error: "Page selections are required" },
+        { status: 400 }
+      );
     }
+
+    const selections: number[][] = JSON.parse(selectionsRaw);
+
+    if (
+      !Array.isArray(selections) ||
+      selections.length !== files.length ||
+      selections.some(
+        (item) =>
+          !Array.isArray(item) ||
+          item.length === 0 ||
+          item.some(
+            (page) =>
+              !Number.isInteger(page) ||
+              page < 1
+          )
+      )
+    ) {
+      return NextResponse.json(
+        { error: "Select at least one valid page from every file" },
+        { status: 400 }
+      );
+    }
+
+    // Database-এর অনুমোদিত Print Mode
+    const databasePrintMode =
+      printMode === "bw" ? "black_white" : "colour";
 
     const pricePerPage = printMode === "bw" ? 10 : 15;
     const printerTarget = printMode === "bw" ? "brother" : "epson";
@@ -93,7 +106,6 @@ export async function POST(request: NextRequest) {
 
     const fileRecords = [];
     let totalSelectedPages = 0;
-    let totalFileSize = 0;
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -104,26 +116,17 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      totalFileSize += file.size;
-
       const extension = file.name.split(".").pop()?.toLowerCase() || "";
-
       let mimeType = file.type.toLowerCase();
 
-      if (
-        mimeType === "application/pdf" ||
-        extension === "pdf"
-      ) {
+      if (mimeType === "application/pdf" || extension === "pdf") {
         mimeType = "application/pdf";
       } else if (
         ["image/jpeg", "image/jpg"].includes(mimeType) ||
         ["jpg", "jpeg"].includes(extension)
       ) {
         mimeType = "image/jpeg";
-      } else if (
-        mimeType === "image/png" ||
-        extension === "png"
-      ) {
+      } else if (mimeType === "image/png" || extension === "png") {
         mimeType = "image/png";
       } else {
         throw new Error(`${file.name}: Only PDF, JPG and PNG are allowed`);
@@ -140,31 +143,13 @@ export async function POST(request: NextRequest) {
         if (pageCount < 1) {
           throw new Error(`${file.name}: PDF has no pages`);
         }
-      } else {
-        const imagePdf = await PDFDocument.create();
-
-        if (mimeType === "image/png") {
-          await imagePdf.embedPng(bytes);
-        } else {
-          await imagePdf.embedJpg(bytes);
-        }
       }
 
-      let selectedPages = selections[i] || [];
-
-      if (selectedPages.length === 0) {
-        selectedPages = Array.from(
-          { length: pageCount },
-          (_, index) => index + 1
-        );
-      }
-
-      selectedPages = [...new Set(selectedPages)].sort(
+      const selectedPages = [...new Set(selections[i])].sort(
         (a, b) => a - b
       );
 
       if (
-        selectedPages.length === 0 ||
         selectedPages.some(
           (page) => page < 1 || page > pageCount
         )
@@ -172,8 +157,10 @@ export async function POST(request: NextRequest) {
         throw new Error(`${file.name}: Invalid selected pages`);
       }
 
-      if (mimeType !== "application/pdf" &&
-          (selectedPages.length !== 1 || selectedPages[0] !== 1)) {
+      if (
+        mimeType !== "application/pdf" &&
+        (selectedPages.length !== 1 || selectedPages[0] !== 1)
+      ) {
         throw new Error(`${file.name}: Images have only one page`);
       }
 
@@ -218,7 +205,7 @@ export async function POST(request: NextRequest) {
         order_id: orderId,
         customer_name: customerName || null,
         phone: phone || null,
-        print_mode: printMode,
+        print_mode: databasePrintMode,
         printer_target: printerTarget,
         page_count: totalSelectedPages,
         copies,
@@ -228,9 +215,7 @@ export async function POST(request: NextRequest) {
         status: "Awaiting Payment",
       });
 
-    if (orderError) {
-      throw orderError;
-    }
+    if (orderError) throw orderError;
 
     orderInserted = true;
 
@@ -238,9 +223,9 @@ export async function POST(request: NextRequest) {
       .from("qr_print_files")
       .insert(fileRecords);
 
-    if (filesError) {
-      throw filesError;
-    }
+    if (filesError) throw filesError;
+
+    const amountInPaise = Math.round(totalAmount * 100);
 
     const razorpayResponse = await fetch(
       "https://api.razorpay.com/v1/orders",
@@ -255,7 +240,7 @@ export async function POST(request: NextRequest) {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          amount: Math.round(totalAmount * 100),
+          amount: amountInPaise,
           currency: "INR",
           receipt: orderId,
         }),
@@ -265,7 +250,11 @@ export async function POST(request: NextRequest) {
     const razorpayData = await razorpayResponse.json();
 
     if (!razorpayResponse.ok || !razorpayData.id) {
-      throw new Error("Razorpay order creation failed");
+      console.error("Razorpay error:", razorpayData);
+      throw new Error(
+        razorpayData.error?.description ||
+        "Razorpay order creation failed"
+      );
     }
 
     const { error: updateError } = await supabase
@@ -275,16 +264,17 @@ export async function POST(request: NextRequest) {
       })
       .eq("order_id", orderId);
 
-    if (updateError) {
-      throw updateError;
-    }
+    if (updateError) throw updateError;
 
     return NextResponse.json({
       success: true,
+      orderId,
       order_id: orderId,
+      razorpayOrderId: razorpayData.id,
       razorpay_order_id: razorpayData.id,
+      keyId: razorpayKeyId,
       key_id: razorpayKeyId,
-      amount: Math.round(totalAmount * 100),
+      amount: amountInPaise,
       currency: "INR",
       page_count: totalSelectedPages,
       copies,
