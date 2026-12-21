@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { PDFDocument } from "pdf-lib";
-import { randomUUID } from "crypto";
 
 export const runtime = "nodejs";
 
@@ -31,108 +30,84 @@ export async function POST(request: NextRequest) {
   const uploadedPaths: string[] = [];
 
   try {
-    const form = await request.formData();
+    const body = await request.json();
 
-    const files = form.getAll("files").filter(
-      (item): item is File => item instanceof File
-    );
+    orderId = String(body.orderId || "");
 
-    if (files.length === 0 || files.length > MAX_FILES) {
-      return NextResponse.json(
-        { error: "Upload between 1 and 10 files" },
-        { status: 400 }
-      );
+    if (!/^QR-[0-9a-f-]{36}$/i.test(orderId)) {
+      throw new Error("Invalid order ID");
     }
 
-    const printMode = String(form.get("printMode") || "");
-    const copies = Number(form.get("copies") || 1);
+    const files = body.files;
 
-    const customerName = String(form.get("customerName") || "").trim();
-    const phone = String(form.get("phone") || "").trim();
+    if (!Array.isArray(files) || files.length < 1 || files.length > MAX_FILES) {
+      throw new Error("Upload between 1 and 10 files");
+    }
+
+    const printMode = String(body.printMode || "");
+    const copies = Number(body.copies || 1);
+    const customerName = String(body.customerName || "").trim();
+    const phone = String(body.phone || "").trim();
 
     if (!["bw", "color"].includes(printMode)) {
-      return NextResponse.json(
-        { error: "Invalid print mode" },
-        { status: 400 }
-      );
+      throw new Error("Invalid print mode");
     }
 
     if (!Number.isInteger(copies) || copies < 1 || copies > 100) {
-      return NextResponse.json(
-        { error: "Copies must be between 1 and 100" },
-        { status: 400 }
-      );
+      throw new Error("Copies must be between 1 and 100");
     }
 
-    const selectionsRaw = form.get("selections");
-
-    if (typeof selectionsRaw !== "string" || !selectionsRaw) {
-      return NextResponse.json(
-        { error: "Page selections are required" },
-        { status: 400 }
-      );
-    }
-
-    const selections: number[][] = JSON.parse(selectionsRaw);
-
-    if (
-      !Array.isArray(selections) ||
-      selections.length !== files.length ||
-      selections.some(
-        (item) =>
-          !Array.isArray(item) ||
-          item.length === 0 ||
-          item.some(
-            (page) =>
-              !Number.isInteger(page) ||
-              page < 1
-          )
-      )
-    ) {
-      return NextResponse.json(
-        { error: "Select at least one valid page from every file" },
-        { status: 400 }
-      );
-    }
-
-    // Database-এর অনুমোদিত Print Mode
     const databasePrintMode =
       printMode === "bw" ? "black_white" : "colour";
 
     const pricePerPage = printMode === "bw" ? 10 : 15;
     const printerTarget = printMode === "bw" ? "brother" : "epson";
 
-    orderId = `QR-${randomUUID()}`;
-
     const fileRecords = [];
     let totalSelectedPages = 0;
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-
-      if (file.size <= 0 || file.size > MAX_FILE_SIZE) {
-        throw new Error(
-          `${file.name}: File must be between 1 byte and 20 MB`
-        );
-      }
-
-      const extension = file.name.split(".").pop()?.toLowerCase() || "";
-      let mimeType = file.type.toLowerCase();
-
-      if (mimeType === "application/pdf" || extension === "pdf") {
-        mimeType = "application/pdf";
-      } else if (
-        ["image/jpeg", "image/jpg"].includes(mimeType) ||
-        ["jpg", "jpeg"].includes(extension)
+    for (const file of files) {
+      if (
+        !file ||
+        typeof file.name !== "string" ||
+        typeof file.storagePath !== "string" ||
+        typeof file.mimeType !== "string" ||
+        typeof file.size !== "number" ||
+        !Array.isArray(file.selectedPages)
       ) {
-        mimeType = "image/jpeg";
-      } else if (mimeType === "image/png" || extension === "png") {
-        mimeType = "image/png";
-      } else {
-        throw new Error(`${file.name}: Only PDF, JPG and PNG are allowed`);
+        throw new Error("Invalid uploaded file information");
       }
 
-      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (
+        !file.storagePath.startsWith(`${orderId}/`) ||
+        file.size <= 0 ||
+        file.size > MAX_FILE_SIZE
+      ) {
+        throw new Error(`${file.name}: Invalid file or file size`);
+      }
+
+      const mimeType = file.mimeType.toLowerCase();
+
+      if (!["application/pdf", "image/jpeg", "image/png"].includes(mimeType)) {
+        throw new Error(`${file.name}: Unsupported file type`);
+      }
+
+      const { data: downloadedFile, error: downloadError } =
+        await supabase.storage.from(BUCKET).download(file.storagePath);
+
+      if (downloadError || !downloadedFile) {
+        throw new Error(`${file.name}: Uploaded file not found`);
+      }
+
+      if (
+        downloadedFile.size <= 0 ||
+        downloadedFile.size > MAX_FILE_SIZE ||
+        downloadedFile.size !== file.size
+      ) {
+        throw new Error(`${file.name}: Uploaded file size mismatch`);
+      }
+
+      const bytes = new Uint8Array(await downloadedFile.arrayBuffer());
 
       let pageCount = 1;
 
@@ -145,13 +120,17 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      const selectedPages = [...new Set(selections[i])].sort(
+      const selectedPages = [...new Set(file.selectedPages)].sort(
         (a, b) => a - b
       );
 
       if (
+        selectedPages.length === 0 ||
         selectedPages.some(
-          (page) => page < 1 || page > pageCount
+          (page) =>
+            !Number.isInteger(page) ||
+            page < 1 ||
+            page > pageCount
         )
       ) {
         throw new Error(`${file.name}: Invalid selected pages`);
@@ -165,30 +144,11 @@ export async function POST(request: NextRequest) {
       }
 
       totalSelectedPages += selectedPages.length;
-
-      const safeName = file.name
-        .replace(/[^a-zA-Z0-9._-]/g, "_")
-        .slice(-100);
-
-      const storagePath =
-        `${orderId}/${i}-${randomUUID()}-${safeName}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from(BUCKET)
-        .upload(storagePath, bytes, {
-          contentType: mimeType,
-          upsert: false,
-        });
-
-      if (uploadError) {
-        throw uploadError;
-      }
-
-      uploadedPaths.push(storagePath);
+      uploadedPaths.push(file.storagePath);
 
       fileRecords.push({
         order_id: orderId,
-        storage_path: storagePath,
+        storage_path: file.storagePath,
         original_file_name: file.name,
         mime_type: mimeType,
         file_size: file.size,
@@ -196,8 +156,7 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const totalAmount =
-      totalSelectedPages * copies * pricePerPage;
+    const totalAmount = totalSelectedPages * copies * pricePerPage;
 
     const { error: orderError } = await supabase
       .from("qr_print_orders")
@@ -234,9 +193,7 @@ export async function POST(request: NextRequest) {
         headers: {
           Authorization:
             "Basic " +
-            Buffer.from(
-              `${razorpayKeyId}:${razorpaySecret}`
-            ).toString("base64"),
+            Buffer.from(`${razorpayKeyId}:${razorpaySecret}`).toString("base64"),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -252,16 +209,13 @@ export async function POST(request: NextRequest) {
     if (!razorpayResponse.ok || !razorpayData.id) {
       console.error("Razorpay error:", razorpayData);
       throw new Error(
-        razorpayData.error?.description ||
-        "Razorpay order creation failed"
+        razorpayData.error?.description || "Razorpay order creation failed"
       );
     }
 
     const { error: updateError } = await supabase
       .from("qr_print_orders")
-      .update({
-        razorpay_order_id: razorpayData.id,
-      })
+      .update({ razorpay_order_id: razorpayData.id })
       .eq("order_id", orderId);
 
     if (updateError) throw updateError;
@@ -285,21 +239,12 @@ export async function POST(request: NextRequest) {
     console.error("QR print order creation error:", error);
 
     if (uploadedPaths.length > 0) {
-      await supabase.storage
-        .from(BUCKET)
-        .remove(uploadedPaths);
+      await supabase.storage.from(BUCKET).remove(uploadedPaths);
     }
 
     if (orderInserted && orderId) {
-      await supabase
-        .from("qr_print_files")
-        .delete()
-        .eq("order_id", orderId);
-
-      await supabase
-        .from("qr_print_orders")
-        .delete()
-        .eq("order_id", orderId);
+      await supabase.from("qr_print_files").delete().eq("order_id", orderId);
+      await supabase.from("qr_print_orders").delete().eq("order_id", orderId);
     }
 
     return NextResponse.json(
