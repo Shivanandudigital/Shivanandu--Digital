@@ -57,6 +57,10 @@ export async function POST(request: NextRequest) {
       throw new Error("Copies must be between 1 and 100");
     }
 
+    if (phone && !/^[6-9]\d{9}$/.test(phone)) {
+      throw new Error("Invalid mobile number");
+    }
+
     const databasePrintMode =
       printMode === "bw" ? "black_white" : "colour";
 
@@ -85,6 +89,9 @@ export async function POST(request: NextRequest) {
       ) {
         throw new Error(`${file.name}: Invalid file or file size`);
       }
+
+      // Cleanup-এর জন্য আপলোড করা ফাইলের পাথ সংরক্ষণ
+      uploadedPaths.push(file.storagePath);
 
       const mimeType = file.mimeType.toLowerCase();
 
@@ -120,14 +127,26 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      const selectedPages = [...new Set(file.selectedPages)].sort(
-        (a, b) => a - b
-      );
+      // নির্বাচিত পৃষ্ঠার টাইপ যাচাই
+      const rawSelectedPages: unknown[] = file.selectedPages;
+
+      if (
+        !rawSelectedPages.every(
+          (page): page is number => typeof page === "number"
+        )
+      ) {
+        throw new Error(`${file.name}: Invalid selected pages`);
+      }
+
+      // Duplicate পৃষ্ঠা বাদ দিয়ে সঠিক ক্রমে সাজানো
+      const selectedPages: number[] = Array.from(
+        new Set<number>(rawSelectedPages)
+      ).sort((a: number, b: number) => a - b);
 
       if (
         selectedPages.length === 0 ||
         selectedPages.some(
-          (page) =>
+          (page: number) =>
             !Number.isInteger(page) ||
             page < 1 ||
             page > pageCount
@@ -144,7 +163,6 @@ export async function POST(request: NextRequest) {
       }
 
       totalSelectedPages += selectedPages.length;
-      uploadedPaths.push(file.storagePath);
 
       fileRecords.push({
         order_id: orderId,
@@ -208,6 +226,7 @@ export async function POST(request: NextRequest) {
 
     if (!razorpayResponse.ok || !razorpayData.id) {
       console.error("Razorpay error:", razorpayData);
+
       throw new Error(
         razorpayData.error?.description || "Razorpay order creation failed"
       );
@@ -239,12 +258,25 @@ export async function POST(request: NextRequest) {
     console.error("QR print order creation error:", error);
 
     if (uploadedPaths.length > 0) {
-      await supabase.storage.from(BUCKET).remove(uploadedPaths);
+      const { error: cleanupError } = await supabase.storage
+        .from(BUCKET)
+        .remove(uploadedPaths);
+
+      if (cleanupError) {
+        console.error("QR uploaded file cleanup error:", cleanupError);
+      }
     }
 
     if (orderInserted && orderId) {
-      await supabase.from("qr_print_files").delete().eq("order_id", orderId);
-      await supabase.from("qr_print_orders").delete().eq("order_id", orderId);
+      await supabase
+        .from("qr_print_files")
+        .delete()
+        .eq("order_id", orderId);
+
+      await supabase
+        .from("qr_print_orders")
+        .delete()
+        .eq("order_id", orderId);
     }
 
     return NextResponse.json(
