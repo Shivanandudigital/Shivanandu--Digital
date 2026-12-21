@@ -11,27 +11,51 @@ export async function POST(request: NextRequest) {
     const razorpaySecret = process.env.RAZORPAY_KEY_SECRET;
 
     if (!supabaseUrl || !serviceRoleKey || !razorpaySecret) {
+      console.error("QR_VERIFY_CONFIG_MISSING");
+
       return NextResponse.json(
-        { success: false, error: "Server configuration missing" },
+        { success: false, error: "Server configuration missing", errorCode: "CONFIG_MISSING" },
         { status: 500 }
       );
     }
 
-    const body = await request.json();
+    let body: any;
 
-    const orderId = body.orderId;
-    const razorpayOrderId = body.razorpay_order_id;
-    const razorpayPaymentId = body.razorpay_payment_id;
-    const razorpaySignature = body.razorpay_signature;
+    try {
+      body = await request.json();
+    } catch {
+      console.error("QR_VERIFY_INVALID_JSON");
+
+      return NextResponse.json(
+        { success: false, error: "Invalid request data", errorCode: "INVALID_JSON" },
+        { status: 400 }
+      );
+    }
+
+    const orderId = body?.orderId;
+    const razorpayOrderId = body?.razorpay_order_id;
+    const razorpayPaymentId = body?.razorpay_payment_id;
+    const razorpaySignature = body?.razorpay_signature;
 
     if (
+      typeof orderId !== "string" ||
+      typeof razorpayOrderId !== "string" ||
+      typeof razorpayPaymentId !== "string" ||
+      typeof razorpaySignature !== "string" ||
       !orderId ||
       !razorpayOrderId ||
       !razorpayPaymentId ||
       !razorpaySignature
     ) {
+      console.error("QR_VERIFY_PAYMENT_FIELDS_MISSING", {
+        orderIdPresent: !!orderId,
+        razorpayOrderIdPresent: !!razorpayOrderId,
+        razorpayPaymentIdPresent: !!razorpayPaymentId,
+        signaturePresent: !!razorpaySignature,
+      });
+
       return NextResponse.json(
-        { success: false, error: "Payment details missing" },
+        { success: false, error: "Payment details missing", errorCode: "PAYMENT_FIELDS_MISSING" },
         { status: 400 }
       );
     }
@@ -40,6 +64,15 @@ export async function POST(request: NextRequest) {
       .update(`${razorpayOrderId}|${razorpayPaymentId}`)
       .digest("hex");
 
+    if (!/^[a-fA-F0-9]{64}$/.test(razorpaySignature)) {
+      console.error("QR_VERIFY_SIGNATURE_FORMAT_INVALID");
+
+      return NextResponse.json(
+        { success: false, error: "Invalid payment signature format", errorCode: "SIGNATURE_FORMAT_INVALID" },
+        { status: 400 }
+      );
+    }
+
     const receivedBuffer = Buffer.from(razorpaySignature, "hex");
     const expectedBuffer = Buffer.from(expectedSignature, "hex");
 
@@ -47,8 +80,13 @@ export async function POST(request: NextRequest) {
       receivedBuffer.length !== expectedBuffer.length ||
       !timingSafeEqual(receivedBuffer, expectedBuffer)
     ) {
+      console.error("QR_VERIFY_SIGNATURE_MISMATCH", {
+        orderId,
+        razorpayOrderId,
+      });
+
       return NextResponse.json(
-        { success: false, error: "Invalid payment signature" },
+        { success: false, error: "Invalid payment signature", errorCode: "SIGNATURE_INVALID" },
         { status: 400 }
       );
     }
@@ -67,19 +105,36 @@ export async function POST(request: NextRequest) {
     );
 
     if (error) {
-      console.error("Payment verification database error:", error);
+      console.error("QR_VERIFY_DATABASE_RPC_ERROR", {
+        orderId,
+        message: error.message,
+        code: error.code,
+      });
+
       return NextResponse.json(
-        { success: false, error: "Could not update payment" },
+        { success: false, error: "Could not update payment", errorCode: "DATABASE_RPC_ERROR" },
         { status: 500 }
       );
     }
 
     if (!data?.success) {
+      console.error("QR_VERIFY_DATABASE_REJECTED", {
+        orderId,
+        razorpayOrderId,
+        result: data,
+      });
+
       return NextResponse.json(
-        { success: false, error: data?.message || "Payment verification failed" },
+        {
+          success: false,
+          error: data?.message || "Payment verification failed",
+          errorCode: "DATABASE_REJECTED",
+        },
         { status: 400 }
       );
     }
+
+    console.log("QR_VERIFY_SUCCESS", { orderId });
 
     return NextResponse.json({
       success: true,
@@ -87,10 +142,10 @@ export async function POST(request: NextRequest) {
       orderId,
     });
   } catch (error) {
-    console.error("QR payment verification error:", error);
+    console.error("QR_VERIFY_UNEXPECTED_ERROR", error);
 
     return NextResponse.json(
-      { success: false, error: "Payment verification failed" },
+      { success: false, error: "Payment verification failed", errorCode: "UNEXPECTED_ERROR" },
       { status: 500 }
     );
   }
