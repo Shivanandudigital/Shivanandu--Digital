@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { createClient } from "@supabase/supabase-js";
 import { PDFDocument } from "pdf-lib";
 
 type PrintFile = {
@@ -44,6 +45,16 @@ export default function PrintPage() {
     };
   }, []);
 
+  function getMimeType(file: File) {
+    const extension = file.name.split(".").pop()?.toLowerCase();
+
+    if (extension === "pdf") return "application/pdf";
+    if (["jpg", "jpeg"].includes(extension || "")) return "image/jpeg";
+    if (extension === "png") return "image/png";
+
+    return file.type;
+  }
+
   async function handleFiles(event: React.ChangeEvent<HTMLInputElement>) {
     const selected = Array.from(event.target.files || []);
 
@@ -62,11 +73,13 @@ export default function PrintPage() {
       const newFiles: PrintFile[] = [];
 
       for (const file of selected) {
-        if (file.size > 20 * 1024 * 1024) {
-          throw new Error(`${file.name}: ফাইলের সাইজ ২০ MB-এর বেশি।`);
+        if (file.size <= 0 || file.size > 20 * 1024 * 1024) {
+          throw new Error(`${file.name}: ফাইলের সাইজ ২০ MB-এর মধ্যে হতে হবে।`);
         }
 
-        if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
+        const mimeType = getMimeType(file);
+
+        if (mimeType === "application/pdf") {
           const bytes = await file.arrayBuffer();
           const pdf = await PDFDocument.load(bytes);
           const pageCount = pdf.getPageCount();
@@ -83,17 +96,14 @@ export default function PrintPage() {
               (_, index) => index + 1
             ),
           });
-        } else if (
-          ["image/jpeg", "image/png"].includes(file.type) ||
-          /\.(jpg|jpeg|png)$/i.test(file.name)
-        ) {
+        } else if (["image/jpeg", "image/png"].includes(mimeType)) {
           newFiles.push({
             file,
             pageCount: 1,
             selectedPages: [1],
           });
         } else {
-          throw new Error(`${file.name}: শুধু PDF, JPG বা PNG ফাইল গ্রহণযোগ্য।`);
+          throw new Error(`${file.name}: শুধু PDF, JPG বা PNG গ্রহণযোগ্য।`);
         }
       }
 
@@ -136,10 +146,7 @@ export default function PrintPage() {
           selectedPages:
             item.selectedPages.length === item.pageCount
               ? []
-              : Array.from(
-                  { length: item.pageCount },
-                  (_, i) => i + 1
-                ),
+              : Array.from({ length: item.pageCount }, (_, i) => i + 1),
         };
       })
     );
@@ -176,27 +183,103 @@ export default function PrintPage() {
     }
 
     setLoading(true);
-    setMessage("অর্ডার তৈরি হচ্ছে...");
 
     try {
-      const formData = new FormData();
+      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+      const publishableKey =
+        process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
 
-      files.forEach((item) => {
-        formData.append("files", item.file);
+      if (!supabaseUrl || !publishableKey) {
+        throw new Error("Supabase public configuration missing");
+      }
+
+      const supabase = createClient(supabaseUrl, publishableKey);
+
+      // প্রথমে ফাইল আপলোডের অনুমতি নেওয়া
+      setMessage("ফাইল আপলোডের ব্যবস্থা তৈরি হচ্ছে...");
+
+      const prepareResponse = await fetch("/api/qr-print-upload-url", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          files: files.map((item) => ({
+            name: item.file.name,
+            size: item.file.size,
+            type: getMimeType(item.file),
+          })),
+        }),
       });
 
-      formData.append("printMode", printMode);
-      formData.append("copies", String(copies));
-      formData.append("customerName", customerName);
-      formData.append("phone", phone);
-      formData.append(
-        "selections",
-        JSON.stringify(files.map((item) => item.selectedPages))
-      );
+      const prepareData = await prepareResponse.json();
+
+      if (!prepareResponse.ok || !prepareData.success) {
+        throw new Error(prepareData.error || "ফাইল আপলোড প্রস্তুত করা যায়নি।");
+      }
+
+      if (
+        !prepareData.orderId ||
+        !Array.isArray(prepareData.uploads) ||
+        prepareData.uploads.length !== files.length
+      ) {
+        throw new Error("Upload information is incomplete.");
+      }
+
+      // সরাসরি Supabase Storage-এ ফাইল আপলোড
+      const uploadedFiles = [];
+
+      for (let i = 0; i < files.length; i++) {
+        const item = files[i];
+        const upload = prepareData.uploads[i];
+
+        setMessage(
+          `ফাইল আপলোড হচ্ছে: ${i + 1}/${files.length} — ${item.file.name}`
+        );
+
+        const { error: uploadError } = await supabase.storage
+          .from("qr-print-files")
+          .uploadToSignedUrl(
+            upload.storagePath,
+            upload.token,
+            item.file,
+            {
+              contentType: getMimeType(item.file),
+              upsert: false,
+            }
+          );
+
+        if (uploadError) {
+          throw new Error(
+            `${item.file.name}: আপলোড ব্যর্থ হয়েছে। ${uploadError.message}`
+          );
+        }
+
+        uploadedFiles.push({
+          name: item.file.name,
+          size: item.file.size,
+          mimeType: getMimeType(item.file),
+          storagePath: upload.storagePath,
+          selectedPages: item.selectedPages,
+        });
+      }
+
+      // ফাইল আপলোড শেষ হলে অর্ডার এবং Razorpay তৈরি
+      setMessage("অর্ডার তৈরি হচ্ছে...");
 
       const response = await fetch("/api/qr-print-create", {
         method: "POST",
-        body: formData,
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          orderId: prepareData.orderId,
+          files: uploadedFiles,
+          printMode,
+          copies,
+          customerName,
+          phone,
+        }),
       });
 
       const data = await response.json();
@@ -208,7 +291,7 @@ export default function PrintPage() {
       const razorpayOrderId =
         data.razorpayOrderId || data.razorpay_order_id;
 
-      const keyId = data.keyId || data.razorpayKeyId;
+      const keyId = data.keyId || data.key_id;
 
       if (!razorpayOrderId || !keyId) {
         throw new Error("পেমেন্ট অর্ডারের তথ্য পাওয়া যায়নি।");
@@ -216,7 +299,7 @@ export default function PrintPage() {
 
       const options = {
         key: keyId,
-        amount: Math.round(totalAmount * 100),
+        amount: data.amount,
         currency: "INR",
         name: "Shivanandu Digital Center",
         description: "QR Self-Service Printing",
@@ -274,16 +357,20 @@ export default function PrintPage() {
       };
 
       const paymentWindow = new window.Razorpay(options);
-      paymentWindow.on("payment.failed", (response: any) => {
+
+      paymentWindow.on("payment.failed", (result: any) => {
         setMessage(
-          response.error?.description || "পেমেন্ট ব্যর্থ হয়েছে। আবার চেষ্টা করুন।"
+          result.error?.description || "পেমেন্ট ব্যর্থ হয়েছে। আবার চেষ্টা করুন।"
         );
       });
+
       paymentWindow.open();
       setMessage("পেমেন্ট উইন্ডো খোলা হচ্ছে...");
     } catch (error) {
       setMessage(
-        error instanceof Error ? error.message : "সমস্যা হয়েছে। আবার চেষ্টা করুন।"
+        error instanceof Error
+          ? error.message
+          : "সমস্যা হয়েছে। আবার চেষ্টা করুন।"
       );
     } finally {
       setLoading(false);
@@ -322,12 +409,16 @@ export default function PrintPage() {
                 multiple
                 className="hidden"
                 onChange={handleFiles}
+                disabled={loading}
               />
             </label>
           </div>
 
           {files.map((item, fileIndex) => (
-            <div key={`${item.file.name}-${fileIndex}`} className="rounded-xl border p-4">
+            <div
+              key={`${item.file.name}-${fileIndex}`}
+              className="rounded-xl border p-4"
+            >
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="break-all font-semibold">{item.file.name}</p>
@@ -338,6 +429,7 @@ export default function PrintPage() {
                 <button
                   type="button"
                   onClick={() => removeFile(fileIndex)}
+                  disabled={loading}
                   className="shrink-0 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600"
                 >
                   মুছুন
@@ -349,6 +441,7 @@ export default function PrintPage() {
                 <button
                   type="button"
                   onClick={() => toggleAll(fileIndex)}
+                  disabled={loading}
                   className="text-sm font-semibold text-blue-700"
                 >
                   {item.selectedPages.length === item.pageCount
@@ -363,6 +456,7 @@ export default function PrintPage() {
                     <button
                       key={page}
                       type="button"
+                      disabled={loading}
                       onClick={() => togglePage(fileIndex, page)}
                       className={`rounded-lg border py-2 text-sm font-medium ${
                         item.selectedPages.includes(page)
@@ -387,6 +481,7 @@ export default function PrintPage() {
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
+                disabled={loading}
                 onClick={() => setPrintMode("bw")}
                 className={`rounded-xl border p-4 ${
                   printMode === "bw"
@@ -401,6 +496,7 @@ export default function PrintPage() {
 
               <button
                 type="button"
+                disabled={loading}
                 onClick={() => setPrintMode("color")}
                 className={`rounded-xl border p-4 ${
                   printMode === "color"
@@ -422,6 +518,7 @@ export default function PrintPage() {
               min="1"
               max="100"
               value={copies}
+              disabled={loading}
               onChange={(e) =>
                 setCopies(
                   Math.max(1, Math.min(100, Number(e.target.value) || 1))
@@ -439,6 +536,7 @@ export default function PrintPage() {
               type="text"
               placeholder="আপনার নাম"
               value={customerName}
+              disabled={loading}
               onChange={(e) => setCustomerName(e.target.value)}
               className="mb-3 w-full rounded-xl border border-slate-300 p-3"
             />
@@ -446,6 +544,7 @@ export default function PrintPage() {
               type="tel"
               placeholder="১০ সংখ্যার মোবাইল নম্বর"
               value={phone}
+              disabled={loading}
               onChange={(e) => setPhone(e.target.value)}
               maxLength={10}
               className="w-full rounded-xl border border-slate-300 p-3"
