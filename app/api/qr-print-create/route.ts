@@ -64,7 +64,8 @@ export async function POST(request: NextRequest) {
     const databasePrintMode =
       printMode === "bw" ? "black_white" : "colour";
 
-    const pricePerPage = printMode === "bw" ? 10 : 15;
+    const firstPagePrice = printMode === "bw" ? 10 : 15;
+    const additionalPagePrice = printMode === "bw" ? 5 : 10;
     const printerTarget = printMode === "bw" ? "brother" : "epson";
 
     const fileRecords = [];
@@ -174,7 +175,12 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const totalAmount = totalSelectedPages * copies * pricePerPage;
+    // মোট প্রিন্ট পৃষ্ঠা = নির্বাচিত পৃষ্ঠা × কপি
+    const totalPrintPages = totalSelectedPages * copies;
+
+    // প্রথম পৃষ্ঠার দাম পুরো অর্ডারে একবার, বাকি পৃষ্ঠাগুলির আলাদা দাম
+    const totalAmount =
+      firstPagePrice + (totalPrintPages - 1) * additionalPagePrice;
 
     const { error: orderError } = await supabase
       .from("qr_print_orders")
@@ -186,7 +192,7 @@ export async function POST(request: NextRequest) {
         printer_target: printerTarget,
         page_count: totalSelectedPages,
         copies,
-        price_per_page: pricePerPage,
+        price_per_page: firstPagePrice,
         total_amount: totalAmount,
         payment_status: "Pending",
         status: "Awaiting Payment",
@@ -251,6 +257,7 @@ export async function POST(request: NextRequest) {
       currency: "INR",
       page_count: totalSelectedPages,
       copies,
+      total_print_pages: totalPrintPages,
       total_amount: totalAmount,
     });
 

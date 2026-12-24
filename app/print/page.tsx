@@ -25,14 +25,20 @@ export default function PrintPage() {
   const [customerName, setCustomerName] = useState("");
   const [phone, setPhone] = useState("");
 
-  const pricePerPage = printMode === "bw" ? 10 : 15;
+  const firstPagePrice = printMode === "bw" ? 10 : 15;
+  const additionalPagePrice = printMode === "bw" ? 5 : 10;
 
   const selectedPageCount = useMemo(
     () => files.reduce((sum, item) => sum + item.selectedPages.length, 0),
     [files]
   );
 
-  const totalAmount = selectedPageCount * copies * pricePerPage;
+  const totalPrintPages = selectedPageCount * copies;
+
+  const totalAmount =
+    totalPrintPages > 0
+      ? firstPagePrice + (totalPrintPages - 1) * additionalPagePrice
+      : 0;
 
   useEffect(() => {
     const script = document.createElement("script");
@@ -227,7 +233,6 @@ export default function PrintPage() {
         throw new Error("Upload information is incomplete.");
       }
 
-      // সরাসরি Supabase Storage-এ ফাইল আপলোড
       const uploadedFiles = [];
 
       for (let i = 0; i < files.length; i++) {
@@ -315,7 +320,6 @@ export default function PrintPage() {
                 "Content-Type": "application/json",
               },
               body: JSON.stringify({
-                // গুরুত্বপূর্ণ: শুরুতে তৈরি হওয়া আসল Order ID ব্যবহার করা হচ্ছে
                 orderId: prepareData.orderId,
                 razorpay_order_id: payment.razorpay_order_id,
                 razorpay_payment_id: payment.razorpay_payment_id,
@@ -492,7 +496,9 @@ export default function PrintPage() {
               >
                 <span className="block text-2xl">⚫</span>
                 <span className="mt-1 block font-bold">সাদা-কালো</span>
-                <span className="text-sm">₹১০ / পৃষ্ঠা</span>
+                <span className="text-sm">
+                  প্রথম পৃষ্ঠা ₹১০, পরের পৃষ্ঠা ₹৫
+                </span>
               </button>
 
               <button
@@ -507,7 +513,9 @@ export default function PrintPage() {
               >
                 <span className="block text-2xl">🌈</span>
                 <span className="mt-1 block font-bold">কালার</span>
-                <span className="text-sm">₹১৫ / পৃষ্ঠা</span>
+                <span className="text-sm">
+                  প্রথম পৃষ্ঠা ₹১৫, পরের পৃষ্ঠা ₹১০
+                </span>
               </button>
             </div>
           </div>
@@ -563,8 +571,20 @@ export default function PrintPage() {
               <span>{copies}</span>
             </div>
             <div className="flex justify-between py-1 text-sm">
-              <span>প্রতি পৃষ্ঠার মূল্য</span>
-              <span>₹{pricePerPage}</span>
+              <span>মোট প্রিন্ট পৃষ্ঠা</span>
+              <span>{totalPrintPages}</span>
+            </div>
+            <div className="flex justify-between py-1 text-sm">
+              <span>প্রথম পৃষ্ঠার মূল্য</span>
+              <span>₹{totalPrintPages > 0 ? firstPagePrice : 0}</span>
+            </div>
+            <div className="flex justify-between py-1 text-sm">
+              <span>
+                বাকি {Math.max(0, totalPrintPages - 1)} পৃষ্ঠা × ₹{additionalPagePrice}
+              </span>
+              <span>
+                ₹{Math.max(0, totalPrintPages - 1) * additionalPagePrice}
+              </span>
             </div>
             <div className="mt-3 flex justify-between border-t border-slate-300 pt-3 text-xl font-bold">
               <span>মোট টাকা</span>
