@@ -41,7 +41,9 @@ export default function PrintPage() {
     document.body.appendChild(script);
 
     return () => {
-      document.body.removeChild(script);
+      if (document.body.contains(script)) {
+        document.body.removeChild(script);
+      }
     };
   }, []);
 
@@ -195,7 +197,6 @@ export default function PrintPage() {
 
       const supabase = createClient(supabaseUrl, publishableKey);
 
-      // প্রথমে ফাইল আপলোডের অনুমতি নেওয়া
       setMessage("ফাইল আপলোডের ব্যবস্থা তৈরি হচ্ছে...");
 
       const prepareResponse = await fetch("/api/qr-print-upload-url", {
@@ -264,7 +265,6 @@ export default function PrintPage() {
         });
       }
 
-      // ফাইল আপলোড শেষ হলে অর্ডার এবং Razorpay তৈরি
       setMessage("অর্ডার তৈরি হচ্ছে...");
 
       const response = await fetch("/api/qr-print-create", {
@@ -315,7 +315,8 @@ export default function PrintPage() {
                 "Content-Type": "application/json",
               },
               body: JSON.stringify({
-                orderId: data.orderId,
+                // গুরুত্বপূর্ণ: শুরুতে তৈরি হওয়া আসল Order ID ব্যবহার করা হচ্ছে
+                orderId: prepareData.orderId,
                 razorpay_order_id: payment.razorpay_order_id,
                 razorpay_payment_id: payment.razorpay_payment_id,
                 razorpay_signature: payment.razorpay_signature,
@@ -331,7 +332,7 @@ export default function PrintPage() {
             }
 
             setMessage(
-              `পেমেন্ট সফল! আপনার অর্ডার নম্বর: ${data.orderId}। প্রিন্টের জন্য পাঠানো হয়েছে।`
+              `পেমেন্ট সফল! আপনার অর্ডার নম্বর: ${prepareData.orderId}। প্রিন্টের জন্য পাঠানো হয়েছে।`
             );
 
             setFiles([]);
